@@ -22,6 +22,8 @@ SCHEMA_STATEMENTS = [
         piece_no    TEXT NOT NULL,
         min_caliber REAL NOT NULL,
         max_caliber REAL NOT NULL,
+        status      TEXT NOT NULL DEFAULT 'active',
+        scrap_id    INTEGER,
         created_at  TEXT NOT NULL DEFAULT (datetime('now')),
         UNIQUE(batch_id, piece_no)
     )
@@ -32,6 +34,8 @@ SCHEMA_STATEMENTS = [
         batch_id  INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
         piece_no  TEXT NOT NULL,
         caliber   REAL NOT NULL,
+        status    TEXT NOT NULL DEFAULT 'active',
+        scrap_id  INTEGER,
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         UNIQUE(batch_id, piece_no)
     )
@@ -74,6 +78,25 @@ SCHEMA_STATEMENTS = [
         created_at       TEXT NOT NULL DEFAULT (datetime('now'))
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS scrap_records (
+        id                      INTEGER PRIMARY KEY,
+        batch_id                INTEGER NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+        piece_kind              TEXT NOT NULL,
+        piece_id                INTEGER NOT NULL,
+        piece_no                TEXT NOT NULL,
+        reference_attempt_id    INTEGER NOT NULL REFERENCES attempts(id),
+        reference_body_piece_no TEXT NOT NULL,
+        reference_lid_piece_no  TEXT NOT NULL,
+        set_was_broken          INTEGER NOT NULL,
+        broken_set_attempt_id   INTEGER,
+        returned_piece_kind     TEXT,
+        returned_piece_id       INTEGER,
+        returned_piece_no       TEXT,
+        state_version           INTEGER NOT NULL,
+        created_at              TEXT NOT NULL DEFAULT (datetime('now'))
+    )
+    """,
 ]
 
 
@@ -97,10 +120,23 @@ def connect(db_path: str | None = None) -> sqlite3.Connection:
     return conn
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
 def init_db(conn: sqlite3.Connection) -> None:
     # autocommit 模式下 DDL 直接生效，无需显式事务
     for statement in SCHEMA_STATEMENTS:
         conn.execute(statement)
+    # 兼容旧库：早期版本的 bodies/lids 没有报损状态列，补上并回填默认值
+    for table in ("bodies", "lids"):
+        cols = _table_columns(conn, table)
+        if "status" not in cols:
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN status TEXT NOT NULL DEFAULT 'active'"
+            )
+        if "scrap_id" not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN scrap_id INTEGER")
 
 
 def get_conn() -> Iterator[sqlite3.Connection]:

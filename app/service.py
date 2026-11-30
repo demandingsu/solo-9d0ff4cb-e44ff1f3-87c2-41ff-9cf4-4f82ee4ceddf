@@ -166,6 +166,21 @@ def _load_snapshot(
     matched_body_ids = {b for b, _ in matched_pairs}
     matched_lid_ids = {l for _, l in matched_pairs}
 
+    scrapped_body_ids = {
+        r["id"]
+        for r in conn.execute(
+            "SELECT id FROM bodies WHERE batch_id = ? AND status = 'scrapped'",
+            (batch_id,),
+        ).fetchall()
+    }
+    scrapped_lid_ids = {
+        r["id"]
+        for r in conn.execute(
+            "SELECT id FROM lids WHERE batch_id = ? AND status = 'scrapped'",
+            (batch_id,),
+        ).fetchall()
+    }
+
     return {
         "bodies": bodies,
         "lids": lids,
@@ -175,6 +190,8 @@ def _load_snapshot(
         "matched_pairs": matched_pairs,
         "matched_body_ids": matched_body_ids,
         "matched_lid_ids": matched_lid_ids,
+        "scrapped_body_ids": scrapped_body_ids,
+        "scrapped_lid_ids": scrapped_lid_ids,
     }
 
 
@@ -197,14 +214,26 @@ def get_matching_snapshot(conn: sqlite3.Connection, batch_no: str) -> dict[str, 
         snap["excluded_pairs"],
         snap["matched_body_ids"],
         snap["matched_lid_ids"],
+        snap["scrapped_body_ids"],
+        snap["scrapped_lid_ids"],
     )
     return {
         "batch_no": batch["batch_no"],
         "state_version": batch["state_version"],
         "total_bodies": len(snap["bodies"]),
         "total_lids": len(snap["lids"]),
-        "free_bodies": len(snap["bodies"]) - len(snap["matched_body_ids"]),
-        "free_lids": len(snap["lids"]) - len(snap["matched_lid_ids"]),
+        "free_bodies": (
+            len(snap["bodies"])
+            - len(snap["matched_body_ids"])
+            - len(snap["scrapped_body_ids"])
+        ),
+        "free_lids": (
+            len(snap["lids"])
+            - len(snap["matched_lid_ids"])
+            - len(snap["scrapped_lid_ids"])
+        ),
+        "scrapped_bodies": len(snap["scrapped_body_ids"]),
+        "scrapped_lids": len(snap["scrapped_lid_ids"]),
         "max_sets": max_sets,
         "pairs": [
             _pair_out(snap["body_by_id"][bid], snap["lid_by_id"][lid])
@@ -325,6 +354,16 @@ def register_attempt(
                 receipt = _attempt_out(row, batch_no, stale)
                 raise ConflictError(code, detail, observed_version, receipt)
 
+            if body_id in snap["scrapped_body_ids"]:
+                return reject(
+                    "BODY_SCRAPPED",
+                    f"壶身 {body_piece_no!r} 已报损，不再参与配盖，试配拒收",
+                )
+            if lid_id in snap["scrapped_lid_ids"]:
+                return reject(
+                    "LID_SCRAPPED",
+                    f"盖 {lid_piece_no!r} 已报损，不再参与配盖，试配拒收",
+                )
             if already_set:
                 partner = snap["lid_by_id"][body_to_lid[body_id]]
                 return reject(
@@ -356,6 +395,8 @@ def register_attempt(
                 snap["matched_lid_ids"],
                 body_id,
                 lid_id,
+                snap["scrapped_body_ids"],
+                snap["scrapped_lid_ids"],
             )
 
             if not fit_ok:
@@ -487,3 +528,231 @@ def list_exclusions(conn: sqlite3.Connection, batch_no: str) -> list[dict[str, s
         (batch["id"],),
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+# ---------- 成套件报损 ----------
+def _scrap_out(
+    row: sqlite3.Row,
+    batch_no: str,
+    *,
+    duplicate: bool = False,
+) -> dict[str, Any]:
+    """把 scrap_records 行组装成报损回执输出。"""
+    if row["returned_piece_kind"] is not None:
+        returned_piece: dict[str, Any] | None = {
+            "piece_kind": row["returned_piece_kind"],
+            "piece_no": row["returned_piece_no"],
+        }
+    else:
+        returned_piece = None
+    return {
+        "id": row["id"],
+        "batch_no": batch_no,
+        "piece_kind": row["piece_kind"],
+        "piece_no": row["piece_no"],
+        "reference_attempt_id": row["reference_attempt_id"],
+        "reference_body_piece_no": row["reference_body_piece_no"],
+        "reference_lid_piece_no": row["reference_lid_piece_no"],
+        "set_was_broken": bool(row["set_was_broken"]),
+        "broken_set_attempt_id": row["broken_set_attempt_id"],
+        "returned_piece": returned_piece,
+        "state_version": row["state_version"],
+        "duplicate": duplicate,
+        "created_at": row["created_at"],
+    }
+
+
+def register_scrap(
+    conn: sqlite3.Connection,
+    batch_no: str,
+    reference_attempt_id: int,
+    piece_kind: str,
+    expected_version: int | None,
+) -> dict[str, Any]:
+    """按成套回执号定位实物并报损（壶身或盖）。
+
+    - 报损件当前仍有搭档：拆开当前这套，搭档退回余件，报损件标记 scrapped；
+    - 报损件已是余件：直接标记 scrapped；
+    - 报损与退回在同一个 ``BEGIN IMMEDIATE`` 事务内一并入账，任一失败整笔回滚；
+    - 该件此前已报损（无论用哪张回执再来报）：不改动状态，返回首次处置回执，
+      并抛出带 ``DUPLICATE_SCRAP`` 的 :class:`ConflictError` 供 API 层回 409。
+    """
+    with _write_lock:
+        # 输入校验（批次/回执/件类型）在事务外完成，不合法不写任何账
+        batch = get_batch(conn, batch_no)
+        batch_id = batch["id"]
+        attempt_row = conn.execute(
+            "SELECT * FROM attempts WHERE id = ? AND batch_id = ?",
+            (reference_attempt_id, batch_id),
+        ).fetchone()
+        if attempt_row is None:
+            raise NotFoundError(
+                f"批次 {batch_no!r} 中没有回执号 {reference_attempt_id} 的试配流水"
+            )
+        if attempt_row["outcome"] != "matched":
+            raise ConflictError(
+                "RECEIPT_NOT_MATCHED",
+                f"回执 {reference_attempt_id} 的结果是 {attempt_row['outcome']!r}，"
+                "不是登记成套的回执，不能据此定位成套实物",
+            )
+
+        if piece_kind == "body":
+            piece_no = attempt_row["body_piece_no"]
+            piece_row = conn.execute(
+                "SELECT * FROM bodies WHERE batch_id = ? AND piece_no = ?",
+                (batch_id, piece_no),
+            ).fetchone()
+        else:
+            piece_no = attempt_row["lid_piece_no"]
+            piece_row = conn.execute(
+                "SELECT * FROM lids WHERE batch_id = ? AND piece_no = ?",
+                (batch_id, piece_no),
+            ).fetchone()
+        if piece_row is None:  # 理论上外键数据完整时不会发生
+            raise NotFoundError(f"回执 {reference_attempt_id} 对应的件 {piece_no!r} 已不存在")
+        piece_id = piece_row["id"]
+
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            observed_version = conn.execute(
+                "SELECT state_version FROM batches WHERE id = ?", (batch_id,)
+            ).fetchone()["state_version"]
+
+            # 拿写锁后重新读件状态：并发下前一个报损事务可能已经提交
+            if piece_kind == "body":
+                current = conn.execute(
+                    "SELECT status, scrap_id FROM bodies WHERE id = ?", (piece_id,)
+                ).fetchone()
+            else:
+                current = conn.execute(
+                    "SELECT status, scrap_id FROM lids WHERE id = ?", (piece_id,)
+                ).fetchone()
+
+            # ---- 幂等：该件已报损，无论用哪张回执，都只返回首次处置结果 ----
+            if current["status"] == "scrapped":
+                first = conn.execute(
+                    "SELECT * FROM scrap_records WHERE id = ?",
+                    (current["scrap_id"],),
+                ).fetchone()
+                receipt = _scrap_out(first, batch_no, duplicate=True)
+                raise ConflictError(
+                    "DUPLICATE_SCRAP",
+                    f"{('壶身' if piece_kind == 'body' else '盖')} {piece_no!r} "
+                    f"已在报损回执 {first['id']} 中处置，重复报损不再入账，仅返回首次处置结果",
+                    observed_version,
+                    receipt,
+                )
+
+            # ---- 按最新状态定位当前搭档（可能与参考回执中的搭档不同）----
+            if piece_kind == "body":
+                set_row = conn.execute(
+                    "SELECT * FROM matched_sets WHERE body_id = ?", (piece_id,)
+                ).fetchone()
+            else:
+                set_row = conn.execute(
+                    "SELECT * FROM matched_sets WHERE lid_id = ?", (piece_id,)
+                ).fetchone()
+
+            set_was_broken = set_row is not None
+            broken_set_attempt_id: int | None = None
+            returned_kind: str | None = None
+            returned_id: int | None = None
+            returned_no: str | None = None
+
+            if set_row is not None:
+                # 拆开当前这套：搭档退回余件
+                broken_set_attempt_id = set_row["attempt_id"]
+                if piece_kind == "body":
+                    partner_row = conn.execute(
+                        "SELECT * FROM lids WHERE id = ?", (set_row["lid_id"],)
+                    ).fetchone()
+                    returned_kind, returned_id, returned_no = (
+                        "lid",
+                        partner_row["id"],
+                        partner_row["piece_no"],
+                    )
+                else:
+                    partner_row = conn.execute(
+                        "SELECT * FROM bodies WHERE id = ?", (set_row["body_id"],)
+                    ).fetchone()
+                    returned_kind, returned_id, returned_no = (
+                        "body",
+                        partner_row["id"],
+                        partner_row["piece_no"],
+                    )
+                conn.execute("DELETE FROM matched_sets WHERE id = ?", (set_row["id"],))
+
+            # 报损件入账（与拆套退回同事务，失败则整体回滚）
+            cur = conn.execute(
+                """
+                INSERT INTO scrap_records (
+                    batch_id, piece_kind, piece_id, piece_no,
+                    reference_attempt_id, reference_body_piece_no, reference_lid_piece_no,
+                    set_was_broken, broken_set_attempt_id,
+                    returned_piece_kind, returned_piece_id, returned_piece_no,
+                    state_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    batch_id,
+                    piece_kind,
+                    piece_id,
+                    piece_no,
+                    reference_attempt_id,
+                    attempt_row["body_piece_no"],
+                    attempt_row["lid_piece_no"],
+                    1 if set_was_broken else 0,
+                    broken_set_attempt_id,
+                    returned_kind,
+                    returned_id,
+                    returned_no,
+                    observed_version + 1,
+                ),
+            )
+            scrap_id = cur.lastrowid
+            if piece_kind == "body":
+                conn.execute(
+                    "UPDATE bodies SET status = 'scrapped', scrap_id = ? WHERE id = ?",
+                    (scrap_id, piece_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE lids SET status = 'scrapped', scrap_id = ? WHERE id = ?",
+                    (scrap_id, piece_id),
+                )
+            conn.execute(
+                "UPDATE batches SET state_version = state_version + 1 WHERE id = ?",
+                (batch_id,),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM scrap_records WHERE id = ?", (scrap_id,)
+            ).fetchone()
+            return _scrap_out(row, batch_no)
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def list_scraps(conn: sqlite3.Connection, batch_no: str) -> list[dict[str, Any]]:
+    """报损回执流水，按入账先后排列。"""
+    batch = get_batch(conn, batch_no)
+    rows = conn.execute(
+        "SELECT * FROM scrap_records WHERE batch_id = ? ORDER BY id", (batch["id"],)
+    ).fetchall()
+    return [_scrap_out(r, batch_no) for r in rows]
+
+
+def get_scrap(
+    conn: sqlite3.Connection, batch_no: str, scrap_id: int
+) -> dict[str, Any]:
+    batch = get_batch(conn, batch_no)
+    row = conn.execute(
+        "SELECT * FROM scrap_records WHERE id = ? AND batch_id = ?",
+        (scrap_id, batch["id"]),
+    ).fetchone()
+    if row is None:
+        raise NotFoundError(
+            f"批次 {batch_no!r} 中没有报损回执号 {scrap_id}"
+        )
+    return _scrap_out(row, batch_no)

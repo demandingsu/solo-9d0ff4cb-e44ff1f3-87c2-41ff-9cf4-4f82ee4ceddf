@@ -37,9 +37,11 @@ echo "== 6. 试合但会降低最大套数：B1-L1 应被 409 拒绝（B2 将无
 curl -sS -X POST "$BASE_URL/batches/$BATCH/attempts" -H 'Content-Type: application/json' \
   -d '{"body_piece_no":"B1","lid_piece_no":"L1","fit_ok":true}' | j || true
 
-echo "== 7. 试合合法配对：B2-L1 登记成套 =="
-curl -sS -X POST "$BASE_URL/batches/$BATCH/attempts" -H 'Content-Type: application/json' \
-  -d '{"body_piece_no":"B2","lid_piece_no":"L1","fit_ok":true}' | j
+echo "== 7. 试合合法配对：B2-L1 登记成套（记下成套回执号） =="
+MATCH_RECEIPT=$(curl -sS -X POST "$BASE_URL/batches/$BATCH/attempts" -H 'Content-Type: application/json' \
+  -d '{"body_piece_no":"B2","lid_piece_no":"L1","fit_ok":true}')
+echo "$MATCH_RECEIPT" | j
+MATCH_ID=$(echo "$MATCH_RECEIPT" | python3 -c "import sys,json; print(json.load(sys.stdin)['id'])")
 
 echo "== 8. 口径不合的回报被拒绝：B3-L1（且 L1 已成套） =="
 curl -sS -X POST "$BASE_URL/batches/$BATCH/attempts" -H 'Content-Type: application/json' \
@@ -52,5 +54,21 @@ curl -sS -X POST "$BASE_URL/batches/$BATCH/attempts" -H 'Content-Type: applicati
 echo "== 10. 最终配盖状态与回报流水 =="
 curl -sS "$BASE_URL/batches/$BATCH/matching" | j
 curl -sS "$BASE_URL/batches/$BATCH/attempts" | j
+
+echo "== 11. 成套件报损：按回执 $MATCH_ID（B2-L1 成套）报损盖 L1，壶身 B2 退回余件 =="
+SCRAP=$(curl -sS -X POST "$BASE_URL/batches/$BATCH/scraps" -H 'Content-Type: application/json' \
+  -d "{\"reference_attempt_id\":$MATCH_ID,\"piece_kind\":\"lid\"}")
+echo "$SCRAP" | j
+
+echo "== 12. 重复报损（同一回执再报一次）：409 且只返回首次处置结果，状态不变 =="
+curl -sS -X POST "$BASE_URL/batches/$BATCH/scraps" -H 'Content-Type: application/json' \
+  -d "{\"reference_attempt_id\":$MATCH_ID,\"piece_kind\":\"lid\"}" | j || true
+
+echo "== 13. 报损后状态：L1 标注 scrapped、配盖建议跳过、试配 L1 被拒收 =="
+curl -sS "$BASE_URL/batches/$BATCH/lids" | j
+curl -sS "$BASE_URL/batches/$BATCH/matching" | j
+curl -sS -X POST "$BASE_URL/batches/$BATCH/attempts" -H 'Content-Type: application/json' \
+  -d '{"body_piece_no":"B2","lid_piece_no":"L1","fit_ok":true}' | j || true
+curl -sS "$BASE_URL/batches/$BATCH/scraps" | j
 
 echo "演示批次号: $BATCH"

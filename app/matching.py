@@ -39,15 +39,26 @@ def build_adjacency(
     excluded_pairs: set[tuple[int, int]],
     matched_body_ids: set[int],
     matched_lid_ids: set[int],
+    scrapped_body_ids: set[int] | None = None,
+    scrapped_lid_ids: set[int] | None = None,
 ) -> dict[int, list[int]]:
     """构造余件二分图：邻接表 key 为壶身 id，value 为可配盖 id 列表。
 
-    已成套的壶身/盖、被排除的配对都不参与余件匹配。
+    已成套的壶身/盖、已报损的壶身/盖、被排除的配对都不参与余件匹配。
     """
-    free_lids = sorted((lid for lid in lids if lid.id not in matched_lid_ids), key=lambda x: x.piece_no)
+    scrapped_body_ids = scrapped_body_ids or set()
+    scrapped_lid_ids = scrapped_lid_ids or set()
+    free_lids = sorted(
+        (
+            lid
+            for lid in lids
+            if lid.id not in matched_lid_ids and lid.id not in scrapped_lid_ids
+        ),
+        key=lambda x: x.piece_no,
+    )
     adjacency: dict[int, list[int]] = {}
     for body in sorted(bodies, key=lambda x: x.piece_no):
-        if body.id in matched_body_ids:
+        if body.id in matched_body_ids or body.id in scrapped_body_ids:
             continue
         neighbors = [
             lid.id
@@ -95,10 +106,18 @@ def maximum_matching_pairs(
     excluded_pairs: set[tuple[int, int]],
     matched_body_ids: set[int],
     matched_lid_ids: set[int],
+    scrapped_body_ids: set[int] | None = None,
+    scrapped_lid_ids: set[int] | None = None,
 ) -> tuple[int, list[tuple[int, int]]]:
     """便捷封装：直接给出最大套数与 (body_id, lid_id) 配对列表。"""
     adjacency = build_adjacency(
-        bodies, lids, excluded_pairs, matched_body_ids, matched_lid_ids
+        bodies,
+        lids,
+        excluded_pairs,
+        matched_body_ids,
+        matched_lid_ids,
+        scrapped_body_ids,
+        scrapped_lid_ids,
     )
     size, lid_to_body = maximum_matching(adjacency)
     pairs = sorted((body_id, lid_id) for lid_id, body_id in lid_to_body.items())
@@ -113,6 +132,8 @@ def can_match_together(
     matched_lid_ids: set[int],
     body_id: int,
     lid_id: int,
+    scrapped_body_ids: set[int] | None = None,
+    scrapped_lid_ids: set[int] | None = None,
 ) -> tuple[bool, int, int, list[tuple[int, int]]]:
     """判定指定壶身与盖能否登记成套。
 
@@ -121,16 +142,26 @@ def can_match_together(
     最优匹配，登记后仍能配出原先的最多套数。
 
     返回 (是否可登记, M, 1+M', 锁定后剩余余件的配对)。
-    若该对本身已被排除或其中一件已成套，则直接判定不可登记。
+    若该对本身已被排除、其中一件已成套或已报损，则直接判定不可登记。
     """
+    scrapped_body_ids = scrapped_body_ids or set()
+    scrapped_lid_ids = scrapped_lid_ids or set()
     adjacency = build_adjacency(
-        bodies, lids, excluded_pairs, matched_body_ids, matched_lid_ids
+        bodies,
+        lids,
+        excluded_pairs,
+        matched_body_ids,
+        matched_lid_ids,
+        scrapped_body_ids,
+        scrapped_lid_ids,
     )
     max_before, _ = maximum_matching(adjacency)
 
     if (
         body_id in matched_body_ids
         or lid_id in matched_lid_ids
+        or body_id in scrapped_body_ids
+        or lid_id in scrapped_lid_ids
         or (body_id, lid_id) in excluded_pairs
         or lid_id not in adjacency.get(body_id, [])
     ):

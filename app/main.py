@@ -26,6 +26,9 @@ from .schemas import (
     LidOut,
     MatchingResultOut,
     PairOut,
+    ScrapCreate,
+    ScrapListOut,
+    ScrapOut,
 )
 
 app = FastAPI(
@@ -260,6 +263,83 @@ def list_exclusions(batch_no: str, conn: sqlite3.Connection = Depends(get_conn))
         raise HTTPException(status_code=404, detail=exc.detail) from exc
 
 
+# ---------- 成套件报损 ----------
+@app.post(
+    "/batches/{batch_no}/scraps",
+    response_model=ScrapOut,
+    tags=["成套件报损"],
+    summary="按成套回执号报损一件（壶身或盖），搭档自动退回余件",
+    description=(
+        "抽检发现裂纹时使用：\n\n"
+        "1. 填写该件**曾经配成成套**的试配回执号（reference_attempt_id）并选择报损壶身或盖；\n"
+        "2. 服务端按回执定位实物：若它现在仍有搭档，先拆开当前这套并把搭档退回余件；"
+        "若已是余件则直接报损；\n"
+        "3. 报损与拆套退回在同一事务内一并入账，任一失败整笔回滚；\n"
+        "4. 回执列出被退回的搭档件号；报损时没有搭档则 returned_piece 为 null 并说明；\n"
+        "5. 报损件仍可在壶身/盖清单中查询，状态标注为 scrapped，配盖建议自动跳过；\n"
+        "6. 幂等：用另一张成套回执再报损同一件，只返回首次处置结果（409 + 首次回执，状态不再变化）。"
+    ),
+    responses={
+        404: {"model": ErrorOut, "description": "批次或回执不存在"},
+        409: {"model": ErrorOut, "description": "回执非成套 / 重复报损（含首次报损回执）"},
+    },
+)
+def create_scrap(
+    batch_no: str,
+    payload: ScrapCreate,
+    conn: sqlite3.Connection = Depends(get_conn),
+) -> Any:
+    try:
+        return service.register_scrap(
+            conn,
+            batch_no,
+            payload.reference_attempt_id,
+            payload.piece_kind,
+            payload.expected_version,
+        )
+    except service.NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=exc.detail) from exc
+    except service.ConflictError as exc:
+        body: dict[str, Any] = {
+            "detail": exc.detail,
+            "reason_code": exc.reason_code,
+            "state_version": exc.state_version,
+        }
+        if exc.receipt is not None:
+            # 重复报损：exc.receipt 即首次报损的完整处置回执
+            body["scrap_receipt"] = exc.receipt
+        raise HTTPException(status_code=409, detail=body) from exc
+
+
+@app.get(
+    "/batches/{batch_no}/scraps",
+    response_model=list[ScrapListOut],
+    tags=["成套件报损"],
+    summary="报损回执流水（含拆套退回的搭档件号）",
+)
+def list_scraps(batch_no: str, conn: sqlite3.Connection = Depends(get_conn)) -> Any:
+    try:
+        return service.list_scraps(conn, batch_no)
+    except service.NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=exc.detail) from exc
+
+
+@app.get(
+    "/batches/{batch_no}/scraps/{scrap_id}",
+    response_model=ScrapOut,
+    tags=["成套件报损"],
+    summary="查询单条报损回执",
+    responses={404: {"model": ErrorOut, "description": "批次或报损回执不存在"}},
+)
+def get_scrap(
+    batch_no: str, scrap_id: int, conn: sqlite3.Connection = Depends(get_conn)
+) -> Any:
+    try:
+        return service.get_scrap(conn, batch_no, scrap_id)
+    except service.NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=exc.detail) from exc
+
+
 # ---------- 输出组装 ----------
 def _body_out(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
     set_row = conn.execute(
@@ -277,6 +357,8 @@ def _body_out(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         "max_caliber": row["max_caliber"],
         "is_matched": set_row is not None,
         "matched_lid_piece_no": set_row["lid_piece_no"] if set_row else None,
+        "status": row["status"],
+        "scrap_id": row["scrap_id"],
     }
 
 
@@ -295,4 +377,6 @@ def _lid_out(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
         "caliber": row["caliber"],
         "is_matched": set_row is not None,
         "matched_body_piece_no": set_row["body_piece_no"] if set_row else None,
+        "status": row["status"],
+        "scrap_id": row["scrap_id"],
     }

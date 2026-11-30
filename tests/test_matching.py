@@ -123,3 +123,52 @@ def test_empty_inventory() -> None:
     size, pairs = maximum_matching_pairs([], [], set(), set(), set())
     assert size == 0
     assert pairs == []
+
+
+# ---------- 报损件不参与余件匹配 ----------
+def test_scrapped_pieces_skipped_in_matching() -> None:
+    bodies = make_bodies([("B1", 8.0, 9.0), ("B2", 8.0, 9.0)])
+    lids = make_lids([("L1", 8.2), ("L2", 8.3)])
+    # 壶身 B1 报损：余件只剩 B2，最多 1 套，配对不含 B1
+    size, pairs = maximum_matching_pairs(
+        bodies, lids, set(), set(), set(), {1}, set()
+    )
+    assert size == 1
+    assert pairs == [(2, 1)]
+
+    # 盖 L1 也报损：B2 只能配 L2
+    size2, pairs2 = maximum_matching_pairs(
+        bodies, lids, set(), set(), set(), {1}, {1}
+    )
+    assert size2 == 1
+    assert pairs2 == [(2, 2)]
+
+    # 全报损 -> 0 套
+    size3, pairs3 = maximum_matching_pairs(
+        bodies, lids, set(), set(), set(), {1, 2}, {1, 2}
+    )
+    assert size3 == 0 and pairs3 == []
+
+
+def test_can_match_together_rejects_scrapped_piece() -> None:
+    bodies = make_bodies([("B1", 8.0, 9.0), ("B2", 8.0, 9.0)])
+    lids = make_lids([("L1", 8.2), ("L2", 8.3)])
+    # B1 已报损，尝试 B1-L1 一律不可登记
+    ok, before, after, _ = can_match_together(
+        bodies, lids, set(), set(), set(), 1, 1, {1}, set()
+    )
+    assert ok is False
+    assert before == 1  # 余件只有 B2，最多 1 套
+    # L1 报损时尝试 B2-L1 同样拒绝
+    ok2, _, _, _ = can_match_together(
+        bodies, lids, set(), set(), set(), 2, 1, set(), {1}
+    )
+    assert ok2 is False
+
+
+def test_build_adjacency_excludes_scrapped() -> None:
+    bodies = make_bodies([("B1", 8.0, 9.0), ("B2", 8.0, 9.0)])
+    lids = make_lids([("L1", 8.2), ("L2", 8.3)])
+    adjacency = build_adjacency(bodies, lids, set(), set(), set(), {1}, {2})
+    assert 1 not in adjacency          # 报损壶身不在图中
+    assert adjacency[2] == [1]         # B2 只能看到未报损的 L1

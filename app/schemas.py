@@ -52,6 +52,10 @@ class BodyOut(BaseModel):
     max_caliber: float
     is_matched: bool = Field(..., description="是否已成套")
     matched_lid_piece_no: str | None = Field(None, description="已成套时配对的盖件号")
+    status: str = Field(
+        ..., description="active=在用余件/成套件；scrapped=已报损（不再参与配盖）"
+    )
+    scrap_id: int | None = Field(None, description="已报损时对应的报损回执号")
 
 
 # ---------- 盖 ----------
@@ -76,6 +80,10 @@ class LidOut(BaseModel):
     caliber: float
     is_matched: bool = Field(..., description="是否已成套")
     matched_body_piece_no: str | None = Field(None, description="已成套时配对的壶身件号")
+    status: str = Field(
+        ..., description="active=在用余件/成套件；scrapped=已报损（不再参与配盖）"
+    )
+    scrap_id: int | None = Field(None, description="已报损时对应的报损回执号")
 
 
 # ---------- 配盖查询 ----------
@@ -91,9 +99,11 @@ class MatchingResultOut(BaseModel):
     state_version: int
     total_bodies: int
     total_lids: int
-    free_bodies: int = Field(..., description="尚未成套的壶身数")
-    free_lids: int = Field(..., description="尚未成套的盖数")
-    max_sets: int = Field(..., description="余件能配出的最多套数")
+    free_bodies: int = Field(..., description="尚未成套且未报损的壶身数")
+    free_lids: int = Field(..., description="尚未成套且未报损的盖数")
+    scrapped_bodies: int = Field(..., description="已报损壶身数（配盖建议跳过）")
+    scrapped_lids: int = Field(..., description="已报损盖数（配盖建议跳过）")
+    max_sets: int = Field(..., description="余件能配出的最多套数（不含报损件）")
     pairs: list[PairOut] = Field(..., description="达到最多套数的一种最优配对")
     matched_sets: list[PairOut] = Field(..., description="已经登记成套的配对")
     exclusion_count: int = Field(..., description="已排除配对累计数")
@@ -141,6 +151,55 @@ class AttemptOut(BaseModel):
     created_at: str
 
 
+# ---------- 成套件报损 ----------
+class ScrapCreate(BaseModel):
+    reference_attempt_id: int = Field(
+        ..., description="该件曾经配成成套的试配回执号（attempts 流水 id），用于按回执找实物"
+    )
+    piece_kind: str = Field(
+        ...,
+        description="报损件类型：body=壶身，lid=盖",
+        pattern="^(body|lid)$",
+    )
+    expected_version: int | None = Field(
+        None,
+        description="可选：师傅查看状态时的版本号；服务端始终按最新已入账状态判定",
+    )
+
+
+class ScrapOut(BaseModel):
+    id: int = Field(..., description="报损回执号")
+    batch_no: str
+    piece_kind: str = Field(..., description="body=壶身，lid=盖")
+    piece_no: str = Field(..., description="实际报损的件号（按回执定位得到）")
+    reference_attempt_id: int = Field(..., description="师傅填写的成套回执号")
+    reference_body_piece_no: str
+    reference_lid_piece_no: str
+    set_was_broken: bool = Field(
+        ..., description="报损时该件是否仍在成套中（true=拆开当前套并退回搭档）"
+    )
+    broken_set_attempt_id: int | None = Field(
+        None, description="被拆开的当前成套对应的试配回执号（可能与参考回执不同）"
+    )
+    returned_piece: "ScrapReturnedPiece | None" = Field(
+        ..., description="被退回余件的搭档；报损时本就没有搭档则为 null"
+    )
+    state_version: int = Field(..., description="报损入账后的状态版本")
+    duplicate: bool = Field(
+        ..., description="true=该件此前已报损，本回执仅复述首次处置结果，未再改动状态"
+    )
+    created_at: str
+
+
+class ScrapReturnedPiece(BaseModel):
+    piece_kind: str
+    piece_no: str
+
+
+class ScrapListOut(ScrapOut):
+    """列表项与单条回执结构一致。"""
+
+
 # ---------- 错误 ----------
 class ErrorOut(BaseModel):
     detail: object
@@ -148,4 +207,7 @@ class ErrorOut(BaseModel):
     state_version: int | None = None
     receipt: "AttemptOut | None" = Field(
         None, description="试配被拒绝时的完整回报回执（审计记录已入账）"
+    )
+    scrap_receipt: "ScrapOut | None" = Field(
+        None, description="重复报损被拒绝时，首次报损的完整处置回执"
     )
